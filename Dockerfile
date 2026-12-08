@@ -20,10 +20,8 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-# Install playwright browsers
-RUN playwright install
-
-RUN playwright install-deps
+# Install Chromium and its system dependencies
+RUN playwright install --with-deps chromium
 
 
 # Copy your app code

@@ -6,20 +6,30 @@ from email.message import EmailMessage
 import logging
 import sys
 import os
+import json
 from dotenv import load_dotenv
-from flask import Flask
-import threading
-load_dotenv() 
+from urllib.parse import urlparse, parse_qs
+load_dotenv()
 
-app = Flask(__name__)
+def get_env(key, default=""):
+    """Read an environment variable and strip surrounding quotes (e.g. from Docker --env-file)."""
+    val = os.environ.get(key, default).strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        val = val[1:-1].strip()
+    return val
 
-@app.route("/")
-def home():
-    return "Bot is running."
-
-def run_dummy_server():
-    port = int(os.environ.get("PORT", 3000))
-    app.run(host="0.0.0.0", port=port)
+# ==== Configuration from environment ====
+RESULT_URL = get_env("RESULT_URL", "https://support.charusat.edu.in/Uniexamresult/frmUniversityResult.aspx")
+INSTITUTE_ID = get_env("INSTITUTE_ID", "1")
+DEGREE_ID = get_env("DEGREE_ID", "155")
+SEMESTER_ID = get_env("SEMESTER_ID", "7")
+ENROLLMENT_NO = get_env("ENROLLMENT_NO", "23cs042")
+BIRTH_DATE = get_env("BIRTH_DATE", "15/10/2005")
+SENDER_EMAIL = get_env("SENDER_EMAIL", "lumbhanishashan1510@gmail.com")
+RECIPIENT_EMAIL = get_env("RECIPIENT_EMAIL", "23cs042@charusat.edu.in")
+CHECK_INTERVAL_SECONDS = int(get_env("CHECK_INTERVAL_SECONDS", "3600"))
+TEST_MODE = get_env("TEST_MODE", "false").lower() in ("true", "1", "yes")
+TEST_SCHEDULE_EXAM = get_env("TEST_SCHEDULE_EXAM", "")
 
 # Configure logging to output to stdout
 logging.basicConfig(
@@ -30,22 +40,39 @@ logging.basicConfig(
 
 def log(msg):
     logging.info(msg)
-
+ocr = ddddocr.DdddOcr(show_ad=False)
 # ==== Email function ====
-def send_email(subject, body, to_email):
+def send_email(subject, body, to_email, html_body=None):
     msg = EmailMessage()
     msg.set_content(body)
+    if html_body:
+        msg.add_alternative(html_body, subtype='html')
     msg['Subject'] = subject
-    msg['From'] = "lumbhanishashan1510@gmail.com"
+    msg['From'] = SENDER_EMAIL
     msg['To'] = to_email
 
     try:
         with smtplib.SMTP_SSL('smtp.gmail.com', 465) as smtp:
-            smtp.login("lumbhanishashan1510@gmail.com", os.environ.get("EMAIL_PASSWORD"))
+            smtp.login(SENDER_EMAIL, get_env("EMAIL_PASSWORD"))
             smtp.send_message(msg)
         log("📧 Email sent successfully.")
     except Exception as e:
-        log("❌ Failed to send email:", e)
+        log(f"❌ Failed to send email: {e}")
+
+# ==== Saved options helpers ====
+OPTIONS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_options.json")
+
+def load_saved_options():
+    """Load the previously saved list of exam option values, or None if not saved yet."""
+    if not os.path.exists(OPTIONS_FILE):
+        return None
+    with open(OPTIONS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_options(option_values):
+    """Persist the list of exam option values to disk."""
+    with open(OPTIONS_FILE, "w", encoding="utf-8") as f:
+        json.dump(option_values, f, indent=2)
 
 # ==== Exam checking function ====
 def check_exam_schedule():
@@ -54,32 +81,74 @@ def check_exam_schedule():
         page = browser.new_page()
 
         try:
-            page.goto("https://charusat.edu.in:912/Uniexamresult/frmUniversityResult.aspx", timeout=60000)
+            page.goto(RESULT_URL, timeout=60000)
 
             # Step-by-step selections
-            page.select_option('select[name="ddlInst"]', '1')    # CSPIT
+            page.select_option('select[name="ddlInst"]', INSTITUTE_ID)    # Institute
             page.wait_for_timeout(10000)
 
-            page.select_option('select[name="ddlDegree"]', '155')  # BTECH(CS)
+            page.select_option('select[name="ddlDegree"]', DEGREE_ID)     # Degree
             page.wait_for_timeout(10000)
 
-            page.select_option('select[name="ddlSem"]', '4')     # Semester 4
+            page.select_option('select[name="ddlSem"]', SEMESTER_ID)      # Semester
             page.wait_for_timeout(1500)
 
-             # Extract available exams
+            # Extract all available exam options
             options = page.query_selector_all('#ddlScheduleExam option')
+            current_options = []
             for opt in options:
-                text = opt.inner_text().strip()
                 value = opt.get_attribute('value')
-                if "2025" in text:
-                    log(f'✅ 2025 Exam Found: {text}')
+                text = opt.inner_text().strip()
+                if value is not None:
+                    current_options.append((value, text))
 
-                    # Select 2025 Exam
+            if not current_options:
+                log("⚠️ No exam options found on page.")
+                return False
+
+            current_values = [value for value, _ in current_options]
+
+            if TEST_MODE:
+                if not TEST_SCHEDULE_EXAM:
+                    log("⚠️ TEST_MODE is enabled but TEST_SCHEDULE_EXAM is not set.")
+                    return False
+                target_options = [(v, t) for v, t in current_options if v == TEST_SCHEDULE_EXAM]
+                if not target_options:
+                    log(f"⚠️ TEST_SCHEDULE_EXAM '{TEST_SCHEDULE_EXAM}' not found in available options.")
+                    return False
+                log(f"🧪 TEST_MODE enabled: using ddlScheduleExam={TEST_SCHEDULE_EXAM}")
+            else:
+                saved_values = load_saved_options()
+
+                if saved_values is None:
+                    save_options(current_values)
+                    log(f"💾 Initialized saved exam options list with {len(current_values)} options.")
+                    return False
+
+                target_options = [(value, text) for value, text in current_options if value not in saved_values]
+
+            if target_options:
+                for value, text in target_options:
+                    log(f'✅ Exam Selected: {text} (value={value})')
+
+                    # Select the target exam option
                     page.select_option("#ddlScheduleExam", value)
                     page.wait_for_timeout(1500)
 
-                    # Enter enrollment number
-                    page.fill("#txtEnrNo", "23cs042")
+                    # Enter enrollment number and date of birth
+                    page.fill("#txtEnrNo", ENROLLMENT_NO)
+                    page.fill("#txtBirthDate", BIRTH_DATE)
+                    captcha_img = page.locator("#imgCaptcha")
+                    captcha_img.wait_for(state="visible")
+                    src = captcha_img.get_attribute("src")  # e.g., "Captcha.ashx?t=1796704977128"
+                    t_param = parse_qs(urlparse(src).query).get("t", [None])[0]
+                    print(f"Captured CAPTCHA timestamp token: {t_param}")
+                    image_bytes = captcha_img.screenshot()
+                    raw_text = ocr.classification(image_bytes)
+                    captcha_code = "".join(raw_text.split())[:5]
+                    print(f"Extracted Captcha: {captcha_code}")
+                    page.fill("#txtCaptchaInput", captcha_code)
+                    
                     page.click("#btnSearch")
                     log("🔍 Searching for SGPA...")
 
@@ -90,16 +159,21 @@ def check_exam_schedule():
 
                     log(f"🎓 SGPA found: {sgpa}")
 
-                    # Send SGPA via email
+                    html_output = page.content()
+
+                    # Send full HTML result via email
                     send_email(
-                        subject="🎓 SGPA Result for 23cs042 (2025 Exam)",
-                        body=f"Exam: {text}\nEnrollment: 23cs042\nSGPA: {sgpa}\nChecked at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                        to_email="23cs042@charusat.edu.in"
+                        subject=f"🎓 SGPA Result for {ENROLLMENT_NO} ({text})",
+                        body=f"Exam: {text}\nEnrollment: {ENROLLMENT_NO}\nSGPA: {sgpa}\nChecked at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                        to_email=RECIPIENT_EMAIL,
+                        html_body=html_output
                     )
 
-                    return True  # Done
+                if not TEST_MODE:
+                    save_options(current_values)
+                return True  # Done
 
-            log("🔄 2025 exam not found yet.")
+            log("🔄 No new exam option found yet.")
             return False
 
         except Exception as e:
@@ -111,15 +185,13 @@ def check_exam_schedule():
 
 # ==== Run check every 1 hours ====
 if __name__ == "__main__":
-    threading.Thread(target=run_dummy_server).start()
-    
     try:
         while True:
             found = check_exam_schedule()
             if found:
                 break
             log('restart...')
-            time.sleep(3600)
+            time.sleep(CHECK_INTERVAL_SECONDS)
     except Exception as e:
         log(f"❌ Uncaught error: {e}")
         time.sleep(60)  # Retry after 1 minutes

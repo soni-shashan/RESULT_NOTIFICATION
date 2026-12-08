@@ -8,6 +8,7 @@ import sys
 import os
 import json
 from dotenv import load_dotenv
+import ddddocr
 from urllib.parse import urlparse, parse_qs
 load_dotenv()
 
@@ -138,11 +139,21 @@ def check_exam_schedule():
                     # Enter enrollment number and date of birth
                     page.fill("#txtEnrNo", ENROLLMENT_NO)
                     page.fill("#txtBirthDate", BIRTH_DATE)
+                    page.wait_for_function("""
+                        () => {
+                            const img = document.querySelector('#imgCaptcha');
+                            if (!img) return false;
+                            const src = img.get_attribute ? img.get_attribute('src') : img.getAttribute('src');
+                            return src && src.includes('Captcha.ashx?t=') && img.complete && img.naturalWidth > 0;
+                        }
+                    """, timeout=10000)
+
+                    page.wait_for_timeout(200)
+                    
                     captcha_img = page.locator("#imgCaptcha")
                     captcha_img.wait_for(state="visible")
                     src = captcha_img.get_attribute("src")  # e.g., "Captcha.ashx?t=1796704977128"
-                    t_param = parse_qs(urlparse(src).query).get("t", [None])[0]
-                    print(f"Captured CAPTCHA timestamp token: {t_param}")
+                    print(f"Captured CAPTCHA timestamp token: {src}")
                     image_bytes = captcha_img.screenshot()
                     raw_text = ocr.classification(image_bytes)
                     captcha_code = "".join(raw_text.split())[:5]
